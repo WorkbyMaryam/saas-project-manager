@@ -1,0 +1,334 @@
+// Prisma schema for the multi-tenant SaaS Project Management System.
+// Tenancy model: Organization is the tenant root. Every tenant-scoped
+// entity carries its own organizationId (denormalized) so tenant-scoping
+// middleware/guards can filter with a single indexed column instead of
+// walking joins (Project -> Team -> Organization) on every query.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Tenancy & Identity
+// ---------------------------------------------------------------------------
+
+model Organization {
+  id        String   @id @default(uuid())
+  name      String
+  slug      String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  memberships  Membership[]
+  teams        Team[]
+  projects     Project[]
+  tasks        Task[]
+  activityLogs ActivityLog[]
+
+  @@map("organizations")
+}
+
+model User {
+  id           String   @id @default(uuid())
+  email        String   @unique
+  passwordHash String
+  firstName    String?
+  lastName     String?
+  avatarUrl    String?
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  memberships     Membership[]
+  teamMemberships TeamMember[]
+  reportedTasks   Task[]         @relation("TaskReporter")
+  assignedTasks   Task[]         @relation("TaskAssignee")
+  comments        Comment[]
+  attachments     Attachment[]
+  activityLogs    ActivityLog[]
+  notifications   Notification[]
+
+  @@map("users")
+}
+
+enum OrgRole {
+  OWNER
+  ADMIN
+  MEMBER
+  GUEST
+}
+
+// A User's membership (and role) within an Organization. This is the
+// primary authorization anchor: every tenant-scoped request resolves the
+// caller's Membership for the target organizationId before proceeding.
+model Membership {
+  id             String   @id @default(uuid())
+  role           OrgRole  @default(MEMBER)
+  userId         String
+  organizationId String
+  createdAt      DateTime @default(now())
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, organizationId])
+  @@index([organizationId])
+  @@map("memberships")
+}
+
+model Team {
+  id             String   @id @default(uuid())
+  name           String
+  organizationId String
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  members      TeamMember[]
+  projects     Project[]
+
+  @@index([organizationId])
+  @@map("teams")
+}
+
+enum TeamRole {
+  LEAD
+  MEMBER
+}
+
+model TeamMember {
+  id       String   @id @default(uuid())
+  role     TeamRole @default(MEMBER)
+  userId   String
+  teamId   String
+  joinedAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  team Team @relation(fields: [teamId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, teamId])
+  @@index([teamId])
+  @@map("team_members")
+}
+
+// ---------------------------------------------------------------------------
+// Projects & Work Tracking
+// ---------------------------------------------------------------------------
+
+enum ProjectType {
+  KANBAN
+  SCRUM
+}
+
+model Project {
+  id             String      @id @default(uuid())
+  key            String // short key used in task numbers, e.g. "ENG" -> ENG-123
+  name           String
+  description    String?
+  type           ProjectType @default(KANBAN)
+  organizationId String
+  teamId         String?
+  taskCounter    Int         @default(0) // last issued Task.number for this project
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  team         Team?        @relation(fields: [teamId], references: [id], onDelete: SetNull)
+  tasks        Task[]
+  sprints      Sprint[]
+
+  @@unique([organizationId, key])
+  @@index([organizationId])
+  @@index([teamId])
+  @@map("projects")
+}
+
+enum SprintStatus {
+  PLANNED
+  ACTIVE
+  COMPLETED
+}
+
+// Only used by SCRUM-type projects; KANBAN projects leave Task.sprintId null.
+model Sprint {
+  id        String       @id @default(uuid())
+  name      String
+  goal      String?
+  status    SprintStatus @default(PLANNED)
+  startDate DateTime?
+  endDate   DateTime?
+  projectId String
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  tasks   Task[]
+
+  @@index([projectId])
+  @@map("sprints")
+}
+
+enum TaskStatus {
+  BACKLOG
+  TODO
+  IN_PROGRESS
+  IN_REVIEW
+  DONE
+}
+
+enum TaskPriority {
+  LOWEST
+  LOW
+  MEDIUM
+  HIGH
+  HIGHEST
+}
+
+enum TaskType {
+  TASK
+  BUG
+  STORY
+  EPIC
+}
+
+model Task {
+  id             String       @id @default(uuid())
+  number         Int // sequential per-project number, paired with Project.key for display (e.g. ENG-123)
+  title          String
+  description    String?
+  status         TaskStatus   @default(TODO)
+  priority       TaskPriority @default(MEDIUM)
+  type           TaskType     @default(TASK)
+  position       Float        @default(0) // fractional-indexing position for drag-and-drop reordering within a status column
+  dueDate        DateTime?
+  organizationId String
+  projectId      String
+  sprintId       String?
+  assigneeId     String?
+  reporterId     String
+  parentTaskId   String?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  project      Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  sprint       Sprint?      @relation(fields: [sprintId], references: [id], onDelete: SetNull)
+  assignee     User?        @relation("TaskAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+  reporter     User         @relation("TaskReporter", fields: [reporterId], references: [id], onDelete: Restrict)
+  parentTask   Task?        @relation("SubTasks", fields: [parentTaskId], references: [id], onDelete: SetNull)
+  subTasks     Task[]       @relation("SubTasks")
+  comments     Comment[]
+  attachments  Attachment[]
+
+  @@unique([projectId, number])
+  @@index([organizationId])
+  @@index([projectId, status])
+  @@index([assigneeId])
+  @@index([sprintId])
+  @@map("tasks")
+}
+
+model Comment {
+  id        String   @id @default(uuid())
+  body      String
+  taskId    String
+  authorId  String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  task        Task         @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  author      User         @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  attachments Attachment[]
+
+  @@index([taskId])
+  @@map("comments")
+}
+
+// Metadata only; actual bytes live behind a mocked S3/Cloudinary-style
+// upload service (see src/modules/uploads). storageKey is the key/path
+// used to fetch the object back from that service.
+model Attachment {
+  id           String   @id @default(uuid())
+  filename     String
+  url          String
+  mimeType     String
+  size         Int
+  storageKey   String
+  taskId       String?
+  commentId    String?
+  uploadedById String
+  createdAt    DateTime @default(now())
+
+  task       Task?    @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  comment    Comment? @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  uploadedBy User     @relation(fields: [uploadedById], references: [id], onDelete: Cascade)
+
+  @@index([taskId])
+  @@index([commentId])
+  @@map("attachments")
+}
+
+// ---------------------------------------------------------------------------
+// Activity & Notifications
+// ---------------------------------------------------------------------------
+
+enum ActivityEntityType {
+  ORGANIZATION
+  TEAM
+  PROJECT
+  TASK
+  COMMENT
+  ATTACHMENT
+}
+
+// Polymorphic log: (entityType, entityId) identifies the target row without
+// a DB-level foreign key, since entityId can point at any of several tables.
+model ActivityLog {
+  id             String             @id @default(uuid())
+  action         String // e.g. "task.created", "task.status_changed", "comment.added"
+  entityType     ActivityEntityType
+  entityId       String
+  organizationId String
+  actorId        String
+  metadata       Json?
+  createdAt      DateTime           @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  actor        User         @relation(fields: [actorId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+  @@index([entityType, entityId])
+  @@index([createdAt])
+  @@map("activity_logs")
+}
+
+enum NotificationType {
+  TASK_ASSIGNED
+  TASK_STATUS_CHANGED
+  COMMENT_ADDED
+  MENTION
+  DUE_DATE_REMINDER
+}
+
+// Fanned out by BullMQ workers that consume ActivityLog events.
+model Notification {
+  id        String           @id @default(uuid())
+  type      NotificationType
+  title     String
+  message   String
+  isRead    Boolean          @default(false)
+  metadata  Json?
+  userId    String
+  createdAt DateTime         @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead])
+  @@map("notifications")
+}
